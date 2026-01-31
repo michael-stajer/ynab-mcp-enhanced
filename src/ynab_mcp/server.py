@@ -8,6 +8,8 @@ from fastmcp import Context, FastMCP
 
 from ynab_mcp.config import config
 from ynab_mcp.ynab import YNABClient
+from ynab_mcp.date_parser import DateParser
+from ynab_mcp.search_filter import TransactionFilter
 
 ynab = YNABClient()
 mcp = FastMCP(name="ynab")
@@ -252,6 +254,150 @@ async def update_transaction(
         memo,
         cleared,
     )
+
+
+@mcp.tool()
+async def search_transactions(
+    ctx: Context,
+    budget_id: str,
+    text_query: Optional[str] = None,
+    date_expression: Optional[str] = None,
+    since_date: Optional[str] = None,
+    until_date: Optional[str] = None,
+    account_id: Optional[str] = None,
+    category_id: Optional[str] = None,
+    min_amount: Optional[int] = None,
+    max_amount: Optional[int] = None,
+    search_fields: Optional[str] = None,
+    limit: int = 100,
+) -> Dict[str, Any]:
+    """
+    Search transactions with advanced filtering capabilities.
+
+    Supports text search, natural language dates, and amount filtering.
+    All filters are combined with AND logic.
+
+    Args:
+        budget_id: The budget ID to search transactions in
+        text_query: Text to search for in payee names and memos (e.g., "Amazon")
+        date_expression: Natural language date expression (e.g., "last month", "Q1 2024", "year-to-date")
+        since_date: Optional start date in YYYY-MM-DD format (overrides date_expression)
+        until_date: Optional end date in YYYY-MM-DD format (overrides date_expression)
+        account_id: Optional account ID filter
+        category_id: Optional category ID filter
+        min_amount: Minimum amount in milliunits (negative for outflows, e.g., -100000 = -$100)
+        max_amount: Maximum amount in milliunits (negative for outflows, e.g., -10000 = -$10)
+        search_fields: Comma-separated list of fields to search (default: payee_name,memo,import_payee_name,category_name)
+        limit: Maximum number of results to return (default: 100)
+
+    Returns:
+        Dictionary with filtered transactions and search metadata
+
+    Examples:
+        - Find Amazon purchases last month:
+          search_transactions(budget_id="...", text_query="Amazon", date_expression="last month")
+
+        - Find large expenses in Q1 2024:
+          search_transactions(budget_id="...", date_expression="Q1 2024", max_amount=-100000)
+
+        - Search for Starbucks year-to-date:
+          search_transactions(budget_id="...", text_query="Starbucks", date_expression="ytd")
+
+    Note:
+        YNAB amounts are in milliunits (1000 = $1.00).
+        Outflows are negative, inflows are positive.
+    """
+    ctx.info(f"Searching transactions in budget {budget_id}...")
+
+    # Parse date expression if provided
+    start_date = since_date
+    end_date = until_date
+
+    if date_expression and not (since_date and until_date):
+        date_range = DateParser.parse(date_expression)
+        if date_range:
+            parsed_start, parsed_end = date_range.to_ynab_format()
+            if not start_date:
+                start_date = parsed_start
+            if not end_date:
+                end_date = parsed_end
+            ctx.info(f"Parsed date expression '{date_expression}' to {start_date} - {end_date}")
+        else:
+            ctx.warning(f"Could not parse date expression: '{date_expression}'")
+
+    # Build log message for filters
+    filters = []
+    if text_query:
+        filters.append(f"text: '{text_query}'")
+    if start_date and end_date:
+        filters.append(f"dates: {start_date} to {end_date}")
+    elif start_date:
+        filters.append(f"since: {start_date}")
+    elif end_date:
+        filters.append(f"until: {end_date}")
+    if account_id:
+        filters.append(f"account: {account_id}")
+    if category_id:
+        filters.append(f"category: {category_id}")
+    if min_amount is not None:
+        filters.append(f"min amount: {min_amount}")
+    if max_amount is not None:
+        filters.append(f"max amount: {max_amount}")
+    if filters:
+        ctx.info(f"Filters: {', '.join(filters)}")
+
+    # Fetch transactions from YNAB API
+    # Use start_date as since_date to minimize data transfer
+    api_since_date = start_date
+    ctx.info(f"Fetching transactions from API (since_date={api_since_date})...")
+
+    raw_response = await ynab.get_transactions(
+        budget_id, api_since_date, account_id, category_id, limit=None  # Fetch all for filtering
+    )
+
+    # Extract transactions list
+    transactions = raw_response.get("transactions", [])
+    total_fetched = len(transactions)
+    ctx.info(f"Fetched {total_fetched} transactions from API")
+
+    # Parse search_fields if provided
+    fields_list = None
+    if search_fields:
+        fields_list = [f.strip() for f in search_fields.split(",")]
+
+    # Apply client-side filters
+    filtered = TransactionFilter.apply_filters(
+        transactions=transactions,
+        text_query=text_query,
+        search_fields=fields_list,
+        start_date=start_date,
+        end_date=end_date,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        limit=limit
+    )
+
+    result_count = len(filtered)
+    ctx.info(f"Returning {result_count} transactions after filtering")
+
+    return {
+        "transactions": filtered,
+        "metadata": {
+            "total_fetched": total_fetched,
+            "total_returned": result_count,
+            "filters_applied": {
+                "text_query": text_query,
+                "date_expression": date_expression,
+                "start_date": start_date,
+                "end_date": end_date,
+                "account_id": account_id,
+                "category_id": category_id,
+                "min_amount": min_amount,
+                "max_amount": max_amount,
+                "limit": limit
+            }
+        }
+    }
 
 
 def main():

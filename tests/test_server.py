@@ -40,6 +40,7 @@ async def test_list_tools(tools):
     get_budgets
     get_categories
     get_transactions
+    search_transactions
     update_category_budgeted
     update_transaction
     """.split()
